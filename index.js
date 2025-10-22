@@ -2,12 +2,40 @@ const express = require('express')
 const cors = require('cors')
 const { MongoClient, ServerApiVersion, ObjectId } = require('mongodb');
 const app = express()
+var admin = require("firebase-admin");
+
+const decodedd = Buffer.from(process.env.FIREBASE_SERVICE_KEY, 'base64').toString('utf8')
+
+var serviceAccount = JSON.parse(decodedd)
 
 require('dotenv').config()
 const port = process.env.PORT || 3000
 
-app.use(cors);
+app.use(cors());
 app.use(express.json());
+
+admin.initializeApp({
+    credential: admin.credential.cert(serviceAccount)
+});
+
+const verifyToken = async (req, res, next) => {
+    const authHeader = req.headers?.authorization
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+        return res.status(401).send({ message: 'unauthorized access' })
+
+    }
+    const token = authHeader.split(' ')[1];
+
+    try {
+        const decoded = await admin.auth().verifyIdToken(token)
+        req.decoded = decoded;
+        next();
+    }
+    catch (error) {
+        return res.status(401).send({ message: 'unauthorized access' })
+
+    }
+}
 
 
 
@@ -34,6 +62,8 @@ async function run() {
         const myBookDB = client.db("myBookServiceDB")
         const myBookTable = myBookDB.collection("BookServiceInfo")
 
+        const serviceTable = myDB.collection("ServiceInfo");
+
         app.post('/users', async (req, res) => {
             const newUser = req.body;
             const result = await myTable.insertOne(newUser);
@@ -42,54 +72,56 @@ async function run() {
 
         })
 
-        app.get('/users', async (req, res) => {
-            const cursor = myTable.find();
-            const result = await cursor.toArray();
-            res.send(result)
-        })
 
-        app.get('/users', async (req, res) => {
-            const email = req.query.email;
-
-            if (!email) {
-                return res.status(400).send({ message: "Email query missing" });
+        app.get('/users', (req, res, next) => {
+            if (!req.query.email) {
+                // public route
+                return myTable.find().toArray().then(result => res.send(result));
+            } else {
+                // protected route
+                verifyToken(req, res, () => {
+                    if (req.decoded.email !== req.query.email) {
+                        return res.status(403).send({ message: 'forbidden access' });
+                    }
+                    myTable.find({ email: req.query.email }).toArray().then(result => res.send(result));
+                });
             }
-
-
-            const result = await myTable.find({ email }).toArray();
-            res.send(result);
         });
+
+
+
         app.delete('/users/:id', async (req, res) => {
             const id = req.params.id;
 
             try {
-                // Step 1: Find the user by _id to get userEmail
+
                 const user = await myTable.findOne({ _id: new ObjectId(id) });
 
                 if (!user) {
                     return res.status(404).send({ message: "User not found" });
                 }
 
-                // Step 2: Delete the user
+                const userEmail = user.email;
+
+
                 const userDeleteResult = await myTable.deleteOne({ _id: new ObjectId(id) });
 
-                // Step 3: Delete related bookings using userEmail
-                const bookingDeleteResult = await myBookTable.deleteMany({ userEmail: user.email });
 
-                // [Optional] Step 4: Delete services by that user if providers are also stored in same DB
-                const serviceDeleteResult = await serviceTable.deleteMany({ providerEmail: user.email });
+                const bookingDeleteResult = await myBookTable.deleteMany({ userEmail });
 
-                // Final response
+
                 res.send({
                     userDeleted: userDeleteResult,
                     bookingsDeleted: bookingDeleteResult,
-                    servicesDeleted: serviceDeleteResult
+
                 });
+
             } catch (err) {
-                console.error(err);
+                console.error("❌ Delete failed:", err);
                 res.status(500).send({ error: "Internal Server Error" });
             }
         });
+
 
 
         app.get('/updateUser/:id', async (req, res) => {
@@ -129,32 +161,59 @@ async function run() {
 
         })
 
-        app.get('/bookings', async (req, res) => {
-            const cursor = myBookTable.find();
-            const result = await cursor.toArray();
-            res.send(result)
-        })
 
         app.get('/bookings', async (req, res) => {
             const userEmail = req.query.userEmail;
+
+
             if (!userEmail) {
-                return res.status(400).send({ message: "Email query missing" });
+                try {
+                    const cursor = myBookTable.find();
+                    const result = await cursor.toArray();
+                    return res.send(result);
+                } catch (err) {
+                    return res.status(500).send({ message: 'Server error' });
+                }
             }
-            const result = await myBookTable.find({ userEmail }).toArray();
-            res.send(result);
+
+
+            const authHeader = req.headers?.authorization;
+            if (!authHeader || !authHeader.startsWith('Bearer ')) {
+                return res.status(401).send({ message: 'unauthorized access' });
+            }
+            const token = authHeader.split(' ')[1];
+
+            try {
+                const decoded = await admin.auth().verifyIdToken(token);
+
+                if (decoded.email !== userEmail) {
+                    return res.status(403).send({ message: 'forbidden access' });
+                }
+
+                const result = await myBookTable.find({ userEmail }).toArray();
+                return res.send(result);
+
+            } catch (error) {
+                return res.status(401).send({ message: 'invalid token' });
+            }
         });
 
-        app.get('/bookings/:email', async (req, res) => {
+
+        app.get('/bookings/:email', verifyToken, async (req, res) => {
             const userEmail = req.params.email;
+
+            if (userEmail !== req.decoded.email) {
+                return res.status(403).send({ message: 'forbidden access' });
+            }
 
             try {
                 const result = await myBookTable.find({ userEmail }).toArray();
                 res.send(result);
             } catch (err) {
-                res.status(500).send({ message: "Server error" });
+                res.status(500).send({ message: 'Server error' });
             }
-
         });
+
 
         // PATCH route to update status
         app.patch("/bookings/:id", async (req, res) => {
@@ -170,7 +229,7 @@ async function run() {
             res.send(result);
         });
 
-         
+
         // Connect the client to the server	(optional starting in v4.7)
         // await client.connect();
         // Send a ping to confirm a successful connection
@@ -187,7 +246,7 @@ async function run() {
 run().catch(console.dir);
 
 app.get('/', (req, res) => {
-    res.send('Assignment Eleven')
+    res.send('Service Lane Website')
 })
 
 app.listen(port, () => {
